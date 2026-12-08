@@ -12,6 +12,7 @@ From Python:
     trigger("GER = { has_war_with = POL }")   # -> True / False
     surrender("POL")                          # -> {"progress": 0.62, "occupation": 0.5, "limit": 0.8}
     editbox("my_box"), editbox_set("my_box", "text"), decode_country(value)
+    version()                                 # -> {"version": "Operation Postern v1.19.5.0.7c6c", ...}
 A failed bridge command raises BridgeError (BridgeUnavailable if the game isn't reachable).
 
 No window focus or keyboard input is involved; the game does not even need to be in the foreground.
@@ -193,6 +194,16 @@ def surrender(tag: str) -> dict[str, float]:
         except ValueError:
             pass
     return out
+
+
+def version() -> dict[str, str]:
+    """The running game's build: {"version": "Operation Postern v1.19.5.0.7c6c", "timestamp": "6aec984b",
+    "size": "38a3000"} (exe header timestamp and image size, hex). Empty dict on bridges older than
+    bridge.version."""
+    r = send("bridge.version")[0]
+    if not r.startswith("OK "):
+        return {}
+    return dict(kv.partition("=")[::2] for kv in r[3:].rstrip("\n").split(SEP))
 
 
 def editbox(name: str) -> str:

@@ -21,6 +21,7 @@ as in save files (`id = { id = 390 type = 4713 }`).
 | command | does |
 |---|---|
 | `bridge.player` | player's tag |
+| `bridge.version` | the running game's build: `version=Operation Postern v1.19.5.0.7c6c`, `timestamp=` and `size=` (the exe's PE header timestamp and image size, hex), separated by `\x1e`. Also written to `console_bridge.log` at startup |
 | `bridge.country TAG` | live save-format block of one country |
 | `bridge.surrender TAG` | the game's own surrender numbers, as in the war overview tooltip: `progress=` (capitulation at 1), `occupation=` (share of victory points others control), `limit=` (occupation at which it capitulates) |
 | `bridge.tag ID [ID ...]` | tag of each country id (`16=ITA`; `?` if none). Ids follow the order of `common/country_tags/00_countries.txt`, from 1 |
@@ -122,7 +123,7 @@ Battle plans, as the army UI makes them. Built from recorded commands. Divisions
 | `gamespeed N` | the game's own console command: speed 1-5, `0` pauses. With `bridge.pause off` it runs the game unattended |
 
 The hourly tick runs on the frame thread, and at speed 5 the game draws exactly one frame per in-game hour
-(1.20, measured with `bridge.bench`). So limiting the frame rate only slows the game: a 100 ms frame limit made
+(1.19.5, measured with `bridge.bench`). So limiting the frame rate only slows the game: a 100 ms frame limit made
 days 5.5x slower, 33 ms 1.8x slower. There are no surplus frames to skip.
 
 ### `bridge.bench` row format

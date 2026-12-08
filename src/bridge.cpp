@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
+#include <cctype>
 #include <string>
 #include <deque>
 #include <memory>
@@ -288,6 +289,34 @@ static bool ScanData() {
 }
 
 static bool InGameCode(void* p) { return (uint8_t*)p >= g_textStart && (uint8_t*)p < g_textEnd; }
+
+// The game's version string in .rdata, e.g. "Operation Postern v1.19.5.0.7c6c": letters and spaces (the
+// update's name), " v", then digits/dots and a hex build suffix, with at least three dots.
+static std::string g_gameVersion;
+static DWORD g_exeStamp, g_exeSize;   // PE header TimeDateStamp and SizeOfImage
+
+static void FindGameVersion() {
+    auto nt = (IMAGE_NT_HEADERS*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);
+    g_exeStamp = nt->FileHeader.TimeDateStamp;
+    g_exeSize = nt->OptionalHeader.SizeOfImage;
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+        if (memcmp(sec->Name, ".rdata", 6)) continue;
+        uint8_t *a = g_base + sec->VirtualAddress, *e = a + sec->Misc.VirtualSize;
+        for (uint8_t* c = a + 1; c + 4 < e; c++) {
+            if (c[0] != ' ' || c[1] != 'v' || c[2] < '1' || c[2] > '9') continue;
+            uint8_t* s = c;                                     // back to the string's start
+            while (s > a && (isalpha(s[-1]) || s[-1] == ' ' || s[-1] == '\'')) s--;
+            if (s == c || s[-1] != 0 || !isupper(*s)) continue;
+            uint8_t* t = c + 2;
+            int dots = 0;
+            while (t < e && (isdigit(*t) || (*t >= 'a' && *t <= 'f') || *t == '.')) dots += *t++ == '.';
+            if (t >= e || *t != 0 || dots < 3) continue;
+            g_gameVersion.assign((char*)s, t - s);
+            return;
+        }
+    }
+}
 
 // Start of the game function that loads the address of string `s` (exact, NUL-terminated, in .rdata) with a
 // RIP-relative lea. Survives patches that change the function's code, unlike a byte pattern. nullptr if the
@@ -3019,7 +3048,12 @@ static std::string HandleBridgeCommand(const std::string& cmd) {
     if (cmd == "bridge.cmdlog" || cmd.rfind("bridge.cmdlog ", 0) == 0) return CmdLogCommand(cmd.substr(13));
     if (cmd == "bridge.cmdblock" || cmd.rfind("bridge.cmdblock ", 0) == 0) return CmdBlockCommand(cmd.substr(15));
     if (cmd == "bridge.cmdrec" || cmd.rfind("bridge.cmdrec ", 0) == 0) return CmdRecCommand(cmd.substr(13));
-    if (cmd == "bridge.bench" || cmd.rfind("bridge.bench ", 0) == 0) return BenchCommand(cmd.substr(12));    if (cmd.rfind("bridge.object ", 0) == 0) return ObjectCommand(cmd.substr(14));
+    if (cmd == "bridge.bench" || cmd.rfind("bridge.bench ", 0) == 0) return BenchCommand(cmd.substr(12));
+    if (cmd == "bridge.version") {
+        char b[64];
+        snprintf(b, sizeof b, "\x1etimestamp=%08lx\x1esize=%lx", g_exeStamp, g_exeSize);
+        return "OK version=" + (g_gameVersion.empty() ? std::string("?") : g_gameVersion) + b;
+    }    if (cmd.rfind("bridge.object ", 0) == 0) return ObjectCommand(cmd.substr(14));
     if (cmd.rfind("bridge.write ", 0) == 0) return WriteCommand(cmd.substr(13));
     if (cmd.rfind("bridge.mem ", 0) == 0) return MemCommand(cmd.substr(11));
     if (cmd.rfind("bridge.move ", 0) == 0) return MoveCommand(cmd.substr(12));
@@ -3376,6 +3410,9 @@ static DWORD WINAPI InitThread(void*) {
     g_qpcMs = qf.QuadPart / 1000.0;
 
     bool scanned = ScanGame();
+    FindGameVersion();
+    Log("game: %s, exe timestamp %08lx, image size %#lx",
+        g_gameVersion.empty() ? "version string not found" : g_gameVersion.c_str(), g_exeStamp, g_exeSize);
     if (scanned) {
         if (MH_CreateHook(g_dispatch, &hk_dispatch, (void**)&o_dispatch) == MH_OK && MH_EnableHook(g_dispatch) == MH_OK)
             g_dispatch = o_dispatch;  // our own calls skip the watcher
