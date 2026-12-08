@@ -10,7 +10,10 @@
 - It finds the game's functions by **byte patterns** rather than fixed addresses, and hooks them with
   [MinHook](https://github.com/TsudaKageyu/minhook) (in `deps/`). A patch that only moves code leaves the
   patterns working; a patch that changes the code needs them re-derived. `console_bridge.log` says which
-  patterns were not found.
+  patterns were not found. Where a function uses a string of its own, `FindFunctionByString` finds it through
+  that string instead (the RIP-relative `lea` of the string, then the function's start from `.pdata`), which also
+  survives changes to the function's code; the hourly tick (`bridge.bench`) is found this way. Prefer it when
+  re-deriving a broken pattern.
 - The `bridge.*` unit orders build the same `CCommand` objects the game builds for a player's or the AI's
   orders and execute them, so the game's own validation applies.
 

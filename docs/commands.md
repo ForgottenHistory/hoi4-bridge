@@ -13,6 +13,7 @@ as in save files (`id = { id = 390 type = 4713 }`).
 - [Text boxes](#text-boxes)
 - [Unit orders](#unit-orders)
 - [Controlling what the AI does](#controlling-what-the-ai-does)
+- [Speed](#speed)
 - [Research tools](#research-tools)
 
 ## Game state
@@ -112,6 +113,29 @@ Battle plans, as the army UI makes them. Built from recorded commands. Divisions
 - `add TAG ...` / `remove TAG ...` / `clear`: set the countries.
 - `dropped`: returns `Class:TAG=count` and clears.
 - No argument: shows the setup.
+
+## Speed
+
+| command | does |
+|---|---|
+| `bridge.bench [on [PATH] \| off \| mark TEXT]` | times the game's hourly tick (the function that logs "Hourly tick on"; one in-game hour of every country, unit and the AI). With `on`, writes one row per in-game day to a file (default `tick_bench.tsv` in the HOI4 folder), format below; `mark TEXT` writes a `#mark` line. No argument: on/off, days so far, the average of the last 30 days and the last day |
+| `gamespeed N` | the game's own console command: speed 1-5, `0` pauses. With `bridge.pause off` it runs the game unattended |
+
+The hourly tick runs on the frame thread, and at speed 5 the game draws exactly one frame per in-game hour
+(1.20, measured with `bridge.bench`). So limiting the frame rate only slows the game: a 100 ms frame limit made
+days 5.5x slower, 33 ms 1.8x slower. There are no surplus frames to skip.
+
+### `bridge.bench` row format
+
+`#date hours wall_ms tick_ms max_tick_ms max_gap_ms frames`, tab-separated, one row when the next day starts (the
+unfinished day is dropped at `off`):
+
+- `date` the in-game day timed (`1936.1.1`; Paradox calendar, no leap years)
+- `hours` hourly ticks in it (24, fewer for the first day)
+- `wall_ms` real time from the day's first tick to the next day's first tick. Includes time paused
+- `tick_ms` time spent inside the ticks; `wall_ms - tick_ms` is the wait between ticks (game speed, rendering)
+- `max_tick_ms` the slowest hour; `max_gap_ms` the longest wait between two ticks (a pause shows here)
+- `frames` frames drawn during the day
 
 ## Research tools
 

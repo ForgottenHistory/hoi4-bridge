@@ -289,6 +289,42 @@ static bool ScanData() {
 
 static bool InGameCode(void* p) { return (uint8_t*)p >= g_textStart && (uint8_t*)p < g_textEnd; }
 
+// Start of the game function that loads the address of string `s` (exact, NUL-terminated, in .rdata) with a
+// RIP-relative lea. Survives patches that change the function's code, unlike a byte pattern. nullptr if the
+// string is missing or more than one function uses it.
+static uint8_t* FindFunctionByString(const char* s) {
+    auto nt = (IMAGE_NT_HEADERS*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* str = nullptr;
+    size_t n = strlen(s) + 1;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && !str; i++, sec++) {
+        if (memcmp(sec->Name, ".rdata", 6)) continue;
+        uint8_t *a = g_base + sec->VirtualAddress, *e = a + sec->Misc.VirtualSize;
+        for (uint8_t* c = a; c + n <= e; c++)
+            if (*c == (uint8_t)s[0] && !memcmp(c, s, n) && (c == a || c[-1] == 0)) { str = c; break; }
+    }
+    if (!str) return nullptr;
+    uint8_t* found = nullptr;
+    for (uint8_t* c = g_textStart; c + 7 <= g_textEnd; c++) {
+        // REX.W (48/4C) lea r64, [rip+disp32]: 8D, modrm with mod=00 rm=101
+        if ((c[0] != 0x48 && c[0] != 0x4C) || c[1] != 0x8D || (c[2] & 0xC7) != 0x05) continue;
+        if (c + 7 + *(int32_t*)(c + 3) != str) continue;
+        DWORD64 imageBase = 0;
+        auto rf = RtlLookupFunctionEntry((DWORD64)c, &imageBase, nullptr);
+        if (!rf) continue;
+        // A function split into pieces chains its unwind info back to the main piece.
+        for (int guard = 0; guard < 8; guard++) {
+            uint8_t* ui = (uint8_t*)imageBase + rf->UnwindData;
+            if (!(ui[0] >> 3 & 4)) break;                       // UNW_FLAG_CHAININFO
+            rf = (PRUNTIME_FUNCTION)(ui + 4 + ((ui[2] + 1) & ~1) * 2);
+        }
+        uint8_t* fn = (uint8_t*)imageBase + rf->BeginAddress;
+        if (found && found != fn) { Log("string \"%s\" used by more than one function", s); return nullptr; }
+        found = fn;
+    }
+    return found;
+}
+
 static void* g_writableSlot1;   // vtable slot 1 of a country: the save-writable base (set by RawCountryByTag)
 
 // SEH-only helpers (no C++ objects inside)
@@ -2818,12 +2854,172 @@ static std::string PauseCommand(const std::string& args) {
     return p < 0 ? "FAIL pause state unreadable" : p ? "OK paused" : "OK running";
 }
 
+// ---------------------------------------------------------------- tick timing (bridge.bench)
+// The game's hourly tick (the function that logs "Hourly tick on <date>") runs one in-game hour: every
+// country, unit, the AI's share of its daily update. Found through that string, so it survives patches that
+// only move code. We time each call and write one row per in-game day. The date is an int on the game state
+// (hours, year = h / 8760 - 5000, 365-day years); its offset is read from the tick's own `mov ecx, [r15+X]`.
+using HourlyTickFn = void(__fastcall*)(void* gs);
+static HourlyTickFn  o_hourlyTick;
+static uint8_t*      g_hourlyTick;
+static uint32_t      g_dateOff;               // 0 = not found: rows carry no date
+static SRWLOCK       g_benchLock = SRWLOCK_INIT;
+static volatile bool g_benchOn = false;
+static FILE*         g_benchFile;
+static std::string   g_benchPath;
+static volatile LONG g_frames = 0;            // Present calls, counted by hk_present
+static volatile DWORD g_tickThread = 0;
+static double        g_qpcMs;                 // QPC ticks per ms
+struct BenchDay {
+    int day = -1;                             // hours / 24 of the day being timed, -1 = none yet
+    int hours = 0;
+    long long start = 0, lastEnd = 0;         // QPC at the day's first tick start, at the last tick's end
+    double tickMs = 0, maxTickMs = 0, maxGapMs = 0;
+    LONG frames0 = 0;
+};
+static BenchDay      g_bd;
+static unsigned long long g_benchDays = 0;
+static double        g_recentWall[30], g_recentTick[30];
+static std::string   g_benchLast;
+
+// Paradox calendar: no leap years.
+static std::string DateOfHours(int h) {
+    static const int kMonth[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int year = h / 8760 - 5000, doy = (h % 8760) / 24, m = 0;
+    while (m < 11 && doy >= kMonth[m]) doy -= kMonth[m++];
+    char b[32]; snprintf(b, sizeof b, "%d.%d.%d", year, m + 1, doy + 1);
+    return b;
+}
+
+static int ReadDateHours(void* gs) {
+    if (!g_dateOff || !gs) return -1;
+    __try { return *(int*)((uint8_t*)gs + g_dateOff); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+// Called with g_benchLock held. Writes the day in g_bd (if any) ending at QPC `end` (start of the next day).
+static void BenchFlushDay(long long end) {
+    if (g_bd.day < 0 || !g_benchFile) return;
+    double wall = (end - g_bd.start) / g_qpcMs;
+    LONG frames = g_frames - g_bd.frames0;
+    std::string date = g_dateOff ? DateOfHours(g_bd.day * 24) : std::to_string(g_benchDays + 1);
+    fprintf(g_benchFile, "%s\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%ld\n", date.c_str(), g_bd.hours, wall, g_bd.tickMs,
+            g_bd.maxTickMs, g_bd.maxGapMs, frames);
+    fflush(g_benchFile);
+    g_recentWall[g_benchDays % 30] = wall;
+    g_recentTick[g_benchDays % 30] = g_bd.tickMs;
+    g_benchDays++;
+    char b[160];
+    snprintf(b, sizeof b, "last=%s wall=%.0fms tick=%.0fms frames=%ld", date.c_str(), wall, g_bd.tickMs, frames);
+    g_benchLast = b;
+}
+
+static void __fastcall hk_hourlyTick(void* gs) {
+    if (!g_benchOn) { o_hourlyTick(gs); return; }
+    if (g_tickThread != GetCurrentThreadId()) {
+        g_tickThread = GetCurrentThreadId();
+        Log("bench: hourly tick runs on thread %lu", g_tickThread);   // the log's "Present" line names the frame thread
+    }
+    int h = ReadDateHours(gs);
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    o_hourlyTick(gs);
+    QueryPerformanceCounter(&t1);
+    AcquireSRWLockExclusive(&g_benchLock);
+    if (g_benchOn) {
+        // Without a date, every 24 ticks make a day.
+        int day = h >= 0 ? h / 24 : (g_bd.day < 0 ? 0 : (g_bd.hours >= 24 ? g_bd.day + 1 : g_bd.day));
+        if (day != g_bd.day) {
+            BenchFlushDay(t0.QuadPart);
+            g_bd = BenchDay();
+            g_bd.day = day;
+            g_bd.start = t0.QuadPart;
+            g_bd.frames0 = g_frames;
+        } else {
+            double gap = (t0.QuadPart - g_bd.lastEnd) / g_qpcMs;
+            if (gap > g_bd.maxGapMs) g_bd.maxGapMs = gap;
+        }
+        double ms = (t1.QuadPart - t0.QuadPart) / g_qpcMs;
+        g_bd.hours++;
+        g_bd.tickMs += ms;
+        if (ms > g_bd.maxTickMs) g_bd.maxTickMs = ms;
+        g_bd.lastEnd = t1.QuadPart;
+    }
+    ReleaseSRWLockExclusive(&g_benchLock);
+}
+
+static bool ScanHourlyTick() {
+    uint8_t* fn = FindFunctionByString("Hourly tick on ");
+    if (!fn) { Log("bench scan: hourly tick not found; bridge.bench disabled"); return false; }
+    g_hourlyTick = fn;
+    // mov ecx, [r15+disp32] ; sub ecx, 0x29C55C0 (hours from year -5000 to year 0)
+    if (uint8_t* p = FindPattern(fn, fn + 0x400, "41 8B 8F ?? ?? ?? ?? 81 E9 C0 55 9C 02"))
+        g_dateOff = *(uint32_t*)(p + 3);
+    Log("bench scan: hourly tick=hoi4+%#llx date at gamestate+%#x", (unsigned long long)(fn - g_base), g_dateOff);
+    return true;
+}
+
+static std::string BenchCommand(const std::string& args) {
+    if (!o_hourlyTick) return "FAIL hourly tick not hooked (see console_bridge.log)";
+    auto w = Words(args);
+    std::string a = w.empty() ? "" : w[0];
+    if (a == "on") {
+        std::string path;
+        if (w.size() > 1) path = args.substr(args.find(w[1]));
+        else {
+            path = g_logPath;
+            path.resize(path.find_last_of('\\') + 1);
+            path += "tick_bench.tsv";
+        }
+        AcquireSRWLockExclusive(&g_benchLock);
+        if (g_benchFile) fclose(g_benchFile);
+        g_benchFile = _fsopen(path.c_str(), "w", _SH_DENYWR);
+        if (g_benchFile)
+            fprintf(g_benchFile, "#date\thours\twall_ms\ttick_ms\tmax_tick_ms\tmax_gap_ms\tframes\n");
+        g_bd = BenchDay();
+        g_benchDays = 0;
+        g_benchLast.clear();
+        g_benchPath = path;
+        g_benchOn = g_benchFile != nullptr;
+        ReleaseSRWLockExclusive(&g_benchLock);
+        return g_benchOn ? "OK timing to " + path : "FAIL can't write " + path;
+    }
+    if (a == "off") {
+        AcquireSRWLockExclusive(&g_benchLock);
+        g_benchOn = false;
+        if (g_benchFile) fclose(g_benchFile);   // the unfinished day is dropped
+        g_benchFile = nullptr;
+        unsigned long long n = g_benchDays;
+        ReleaseSRWLockExclusive(&g_benchLock);
+        return "OK timing off, " + std::to_string(n) + " days in " + g_benchPath;
+    }
+    if (a == "mark" && w.size() > 1) {
+        std::string text = args.substr(args.find(w[1]));
+        AcquireSRWLockExclusive(&g_benchLock);
+        if (g_benchFile) { fprintf(g_benchFile, "#mark\t%s\n", text.c_str()); fflush(g_benchFile); }
+        ReleaseSRWLockExclusive(&g_benchLock);
+        return g_benchOn ? "OK" : "FAIL not timing";
+    }
+    if (!a.empty()) return "FAIL usage: bridge.bench [on [PATH] | off | mark TEXT]";
+    AcquireSRWLockExclusive(&g_benchLock);
+    std::string out = g_benchOn ? "OK on days=" + std::to_string(g_benchDays) : "OK off";
+    size_t n = (size_t)std::min<unsigned long long>(g_benchDays, 30);
+    if (g_benchOn && n) {
+        double w = 0, t = 0;
+        for (size_t i = 0; i < n; i++) { w += g_recentWall[i]; t += g_recentTick[i]; }
+        char b[96];
+        snprintf(b, sizeof b, " avg%zu: wall=%.0fms tick=%.0fms ", n, w / n, t / n);
+        out += b + g_benchLast;
+    }
+    ReleaseSRWLockExclusive(&g_benchLock);
+    return out;
+}
+
 static std::string HandleBridgeCommand(const std::string& cmd) {
     if (cmd == "bridge.wars" || cmd.rfind("bridge.wars ", 0) == 0) return WarsCommand(cmd.substr(11));
     if (cmd == "bridge.cmdlog" || cmd.rfind("bridge.cmdlog ", 0) == 0) return CmdLogCommand(cmd.substr(13));
     if (cmd == "bridge.cmdblock" || cmd.rfind("bridge.cmdblock ", 0) == 0) return CmdBlockCommand(cmd.substr(15));
     if (cmd == "bridge.cmdrec" || cmd.rfind("bridge.cmdrec ", 0) == 0) return CmdRecCommand(cmd.substr(13));
-    if (cmd.rfind("bridge.object ", 0) == 0) return ObjectCommand(cmd.substr(14));
+    if (cmd == "bridge.bench" || cmd.rfind("bridge.bench ", 0) == 0) return BenchCommand(cmd.substr(12));    if (cmd.rfind("bridge.object ", 0) == 0) return ObjectCommand(cmd.substr(14));
     if (cmd.rfind("bridge.write ", 0) == 0) return WriteCommand(cmd.substr(13));
     if (cmd.rfind("bridge.mem ", 0) == 0) return MemCommand(cmd.substr(11));
     if (cmd.rfind("bridge.move ", 0) == 0) return MoveCommand(cmd.substr(12));
@@ -3071,6 +3267,7 @@ static HRESULT __stdcall hk_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
         Log("Present now on thread %lu (was %lu)", tid, g_frameThread);
         g_frameThread = tid;
     }
+    InterlockedIncrement(&g_frames);
     if (g_ready) {
         if (g_tbReady) MirrorTick();
         RunQueued();
@@ -3175,6 +3372,8 @@ static DWORD WINAPI PipeThread(void*) {
 static DWORD WINAPI InitThread(void*) {
     Log("---- bridge loaded into pid %lu ----", GetCurrentProcessId());
     if (MH_Initialize() != MH_OK) { Log("MinHook init failed"); return 0; }
+    LARGE_INTEGER qf; QueryPerformanceFrequency(&qf);
+    g_qpcMs = qf.QuadPart / 1000.0;
 
     bool scanned = ScanGame();
     if (scanned) {
@@ -3202,6 +3401,12 @@ static DWORD WINAPI InitThread(void*) {
                          MH_CreateHook((void*)g_execAct, &hk_execAct, (void**)&o_execAct) == MH_OK &&
                          MH_EnableHook((void*)g_execCmd) == MH_OK && MH_EnableHook((void*)g_execAct) == MH_OK;
             Log(g_warReady ? "war declaration hooks on" : "war declaration hooks FAILED");
+        }
+        if (ScanHourlyTick()) {
+            bool ok = MH_CreateHook(g_hourlyTick, &hk_hourlyTick, (void**)&o_hourlyTick) == MH_OK &&
+                      MH_EnableHook(g_hourlyTick) == MH_OK;
+            if (!ok) o_hourlyTick = nullptr;
+            Log(ok ? "hourly tick hook on" : "hourly tick hook FAILED");
         }
         if (g_ebReady && ScanTextBox()) {
             g_tbReady = MH_CreateHook((void*)g_tbSetText, &hk_tbSetText, (void**)&o_tbSetText) == MH_OK &&
