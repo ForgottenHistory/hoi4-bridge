@@ -120,6 +120,7 @@ Battle plans, as the army UI makes them. Built from recorded commands. Divisions
 | command | does |
 |---|---|
 | `bridge.bench [on [PATH] \| off \| mark TEXT]` | times the game's hourly tick (the function that logs "Hourly tick on"; one in-game hour of every country, unit and the AI). With `on`, writes one row per in-game day to a file (default `tick_bench.tsv` in the HOI4 folder), format below; `mark TEXT` writes a `#mark` line. No argument: on/off, days so far, the average of the last 30 days and the last day |
+| `bridge.frames [reset]` | frame timing since the last `reset` (which also starts the window): `secs`, `frames`, `hour_ticks` (0 = paused the whole time), `work_mean/p50/p95/max` (ms from the end of one Present to the start of the next: the frame's own CPU work, without the vsync/GPU wait and without bridge commands) and `interval_mean/p50/p95/max` (Present to Present). Percentiles over the last 4096 frames. Client: `hoi4bridge.frames()` |
 | `gamespeed N` | the game's own console command: speed 1-5, `0` pauses. With `bridge.pause off` it runs the game unattended |
 
 The hourly tick runs on the frame thread, and at speed 5 the game draws exactly one frame per in-game hour

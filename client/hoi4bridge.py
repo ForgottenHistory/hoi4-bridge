@@ -206,6 +206,21 @@ def version() -> dict[str, str]:
     return dict(kv.partition("=")[::2] for kv in r[3:].rstrip("\n").split(SEP))
 
 
+def frames(reset: bool = True) -> dict[str, float]:
+    """Frame timing since the last reset (ms): work_* is the frame's own CPU time between two Presents (no vsync,
+    no bridge commands), interval_* is Present to Present; also secs, frames and hour_ticks (0 = paused).
+    reset=True starts a new window after reading. Empty dict until the first reset."""
+    r = _ok(send("bridge.frames reset" if reset else "bridge.frames")[0])
+    out = {}
+    for kv in r.split():
+        k, _, v = kv.partition("=")
+        try:
+            out[k] = float(v)
+        except ValueError:
+            pass
+    return out
+
+
 def editbox(name: str) -> str:
     """Text of the GUI text box with that .gui name."""
     return unescape(_ok(send(f"bridge.editbox {name}")[0])).strip()

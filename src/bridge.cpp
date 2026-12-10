@@ -2942,7 +2942,9 @@ static void BenchFlushDay(long long end) {
     g_benchLast = b;
 }
 
+static volatile LONG g_hourTicks = 0;         // hourly ticks ever run (bridge.frames)
 static void __fastcall hk_hourlyTick(void* gs) {
+    InterlockedIncrement(&g_hourTicks);
     if (!g_benchOn) { o_hourlyTick(gs); return; }
     if (g_tickThread != GetCurrentThreadId()) {
         g_tickThread = GetCurrentThreadId();
@@ -3043,7 +3045,74 @@ static std::string BenchCommand(const std::string& args) {
     return out;
 }
 
+// Frame timing, kept by hk_present (frame thread only, as are console commands, so no lock).
+// work = from the end of one Present to the start of the next: the frame's own CPU work, without the wait in
+// Present (vsync, GPU) and without the bridge's queued commands. interval = Present start to Present start.
+struct FrameStats {
+    long long lastEntry = 0, lastExit = 0;    // QPC
+    long long since = 0;                      // QPC at the last reset
+    LONG ticks0 = 0;
+    unsigned long long n = 0;
+    double workSum = 0, workMax = 0, ivSum = 0, ivMax = 0;
+    float work[4096], iv[4096];               // the most recent frames, for percentiles
+};
+static FrameStats g_fs;
+
+static void FrameStatsOnEntry(long long now) {
+    if (g_fs.lastExit && g_fs.since) {
+        double w = (now - g_fs.lastExit) / g_qpcMs, v = (now - g_fs.lastEntry) / g_qpcMs;
+        size_t i = (size_t)(g_fs.n % 4096);
+        g_fs.work[i] = (float)w; g_fs.iv[i] = (float)v;
+        g_fs.n++;
+        g_fs.workSum += w; g_fs.ivSum += v;
+        if (w > g_fs.workMax) g_fs.workMax = w;
+        if (v > g_fs.ivMax) g_fs.ivMax = v;
+    }
+    g_fs.lastEntry = now;
+}
+
+static void FrameStatsReset() {
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    long long lastEntry = g_fs.lastEntry, lastExit = g_fs.lastExit;
+    g_fs = FrameStats();
+    g_fs.lastEntry = lastEntry; g_fs.lastExit = lastExit;
+    g_fs.since = t.QuadPart;
+    g_fs.ticks0 = g_hourTicks;
+}
+
+static double Percentile(const float* a, size_t n, double p) {
+    std::vector<float> v(a, a + n);
+    size_t k = (size_t)(p * (n - 1));
+    std::nth_element(v.begin(), v.begin() + k, v.end());
+    return v[k];
+}
+
+static std::string FramesCommand(const std::string& args) {
+    auto w = Words(args);
+    if (!w.empty() && w[0] != "reset") return "FAIL usage: bridge.frames [reset]";
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    std::string out;
+    if (!g_fs.since) out = "OK not started (bridge.frames reset starts it)";
+    else {
+        size_t m = (size_t)std::min<unsigned long long>(g_fs.n, 4096);
+        double secs = (t.QuadPart - g_fs.since) / g_qpcMs / 1000.0;
+        char b[512];
+        snprintf(b, sizeof b,
+                 "OK secs=%.2f frames=%llu hour_ticks=%ld work_mean=%.2f work_p50=%.2f work_p95=%.2f work_max=%.2f "
+                 "interval_mean=%.2f interval_p50=%.2f interval_p95=%.2f interval_max=%.2f",
+                 secs, g_fs.n, g_hourTicks - g_fs.ticks0,
+                 g_fs.n ? g_fs.workSum / g_fs.n : 0.0, m ? Percentile(g_fs.work, m, 0.5) : 0.0,
+                 m ? Percentile(g_fs.work, m, 0.95) : 0.0, g_fs.workMax,
+                 g_fs.n ? g_fs.ivSum / g_fs.n : 0.0, m ? Percentile(g_fs.iv, m, 0.5) : 0.0,
+                 m ? Percentile(g_fs.iv, m, 0.95) : 0.0, g_fs.ivMax);
+        out = b;
+    }
+    if (!w.empty()) FrameStatsReset();
+    return out;
+}
+
 static std::string HandleBridgeCommand(const std::string& cmd) {
+    if (cmd == "bridge.frames" || cmd.rfind("bridge.frames ", 0) == 0) return FramesCommand(cmd.substr(13));
     if (cmd == "bridge.wars" || cmd.rfind("bridge.wars ", 0) == 0) return WarsCommand(cmd.substr(11));
     if (cmd == "bridge.cmdlog" || cmd.rfind("bridge.cmdlog ", 0) == 0) return CmdLogCommand(cmd.substr(13));
     if (cmd == "bridge.cmdblock" || cmd.rfind("bridge.cmdblock ", 0) == 0) return CmdBlockCommand(cmd.substr(15));
@@ -3302,11 +3371,16 @@ static HRESULT __stdcall hk_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
         g_frameThread = tid;
     }
     InterlockedIncrement(&g_frames);
+    LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+    FrameStatsOnEntry(t0.QuadPart);
     if (g_ready) {
         if (g_tbReady) MirrorTick();
         RunQueued();
     }
-    return o_present(sc, sync, flags);
+    HRESULT hr = o_present(sc, sync, flags);
+    LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+    g_fs.lastExit = t1.QuadPart;
+    return hr;
 }
 
 static void* PresentAddress() {
